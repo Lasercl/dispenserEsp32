@@ -1,117 +1,170 @@
-#include <WiFi.h>
-#include <FirebaseESP32.h>
-#include <RTClib.h>
-#include <ArduinoJson.h>
-#include <Preferences.h>
-#include <vector>
-#include "WaterLevel.h"
+/**
+ * ==========================================================================================
+ *                                  PANDUAN PEMULA (BEGINNER GUIDE)
+ * ==========================================================================================
+ * Halo! Ini adalah kode untuk "Smart Dispenser" berbasis ESP32.
+ * Kode ini menghubungkan alat hardware (pompa, sensor) ke internet (Firebase).
+ *
+ * CARA MEMBACA KODE:
+ * 1. Bagian atas (Include & Define) adalah "Persiapan" (import library & setting kabel).
+ * 2. Bagian tengah (Global Variables) adalah "Ingatan" (menyimpan data sementara).
+ * 3. void setup() adalah "Persiapan Awal" (dijalankan sekali saat nyala).
+ * 4. void loop() adalah "Otak Utama" (dijalankan terus menerus berulang-ulang).
+ * 5. Fungsi-fungsi lain (void ...) adalah "Perintah Khusus" yang dipanggil oleh otak utama.
+ *
+ * KONSEP UTAMA:
+ * - ESP32 menyalakan WiFi untuk internet.
+ * - ESP32 membaca data dari Firebase (Server Google) untuk tahu kapan harus jalan (Schedule).
+ * - ESP32 mengontrol Relay (Saklar listrik) untuk menyalakan Pompa & Conveyor.
+ * - ESP32 membaca Sensor IR (Infrared) untuk melihat apakah ada botol.
+ * - ESP32 membaca Sensor Flow (Aliran) untuk menghitung berapa ml air yang keluar.
+ */
 
-Preferences prefs;
+// ==========================================================================================
+// 1. LIBRARY (PUSTAKA)
+// ==========================================================================================
+// Kita meminjam kode orang lain agar kita tidak perlu membuat semuanya dari nol.
+#include <WiFi.h>          // Library untuk menghubungkan ESP32 ke WiFi
+#include <FirebaseESP32.h> // Library untuk komunikasi dengan Google Firebase
+#include <RTClib.h>        // Library untuk modul jam waktu nyata (DS3231)
+#include <ArduinoJson.h>   // Library untuk mengolah data teks format JSON
+#include <Preferences.h>   // Library untuk menyimpan setting di memori ESP32 (agar tidak hilang saat mati lampu)
+#include <vector>          // Library untuk membuat daftar dinamis (List)
+#include "WaterLevel.h"    // File tambahan buatan sendiri untuk sensor level air (Ultrasonic)
 
-// ========== CONFIG (SESUAIKAN) ==========
-#define WIFI_SSID "MatthewdanLaser"
-#define WIFI_PASSWORD "ProjectThesis"
-#define FIREBASE_HOST "dispenser-dc485-default-rtdb.asia-southeast1.firebasedatabase.app"
-#define FIREBASE_AUTH "DATABASE_SECRET"
-#define DEVICE_ID "DEVICE123"
+Preferences prefs; // Membuat objek 'prefs' untuk menyimpan setting
 
+// ==========================================================================================
+// 2. KONFIGURASI (SETTING)
+// ==========================================================================================
+// Bagian ini HARUS disesuaikan dengan milikmu sendiri.
+#define WIFI_SSID "MatthewdanLaser"                                                       // Nama WiFi kamu
+#define WIFI_PASSWORD "ProjectThesis"                                                     // Password WiFi kamu
+#define FIREBASE_HOST "dispenser-dc485-default-rtdb.asia-southeast1.firebasedatabase.app" // Alamat database Firebase
+#define FIREBASE_AUTH "DATABASE_SECRET"                                                   // Password rahasia database (Database Secret)
+#define DEVICE_ID "DEVICE123"                                                             // Nama alat ini (bisa dirubah jika punya banyak alat)
+
+// Objek-objek untuk komunikasi Firebase & Jam
 FirebaseData fbdo;
 FirebaseAuth auth;
 FirebaseConfig config;
-RTC_DS3231 rtc;
+RTC_DS3231 rtc; // Objek jam (Real Time Clock)
 
-/* ================= ULTRASONIC =========== */
-#define TRIG_A 18
-#define ECHO_A 19
-#define TRIG_B 5
-#define ECHO_B 17
+// ==========================================================================================
+// 3. PIN DEFINITIONS (PENGKABELAN)
+// ==========================================================================================
+// Menentukan kabel mana yang dipasang ke pin nomor berapa di ESP32.
+/* ULTRASONIC SENSOR (Pengukur Ketinggian Air) */
+#define TRIG_A 18 // Pin Trigger Tank A (Mengirim suara)
+#define ECHO_A 19 // Pin Echo Tank A (Mendengar suara pantulan)
+#define TRIG_B 5  // Pin Trigger Tank B
+#define ECHO_B 17 // Pin Echo Tank B
 
-// ========== PINS ==========
-const uint8_t PUMP1_RELAY_PIN = 27;
-const uint8_t PUMP2_RELAY_PIN = 14;
-const uint8_t CONV_RELAY_PIN = 16;
-const uint8_t PIN_IR_PUMP1 = 25;
-const uint8_t PIN_IR_PUMP2 = 26;
-const uint8_t FLOW_PIN = 33;
-const uint8_t FLOW_PIN2 = 32;
+// Output (Aktuator/Penggerak)
+const uint8_t PUMP1_RELAY_PIN = 27; // Pin untuk Relay Pompa 1
+const uint8_t PUMP2_RELAY_PIN = 14; // Pin untuk Relay Pompa 2
+const uint8_t CONV_RELAY_PIN = 16;  // Pin untuk Relay Conveyor (Ban berjalan)
+
+// Input (Sensor)
+const uint8_t PIN_IR_PUMP1 = 25; // Sensor IR di posisi Pompa 1 (mendeteksi botol)
+const uint8_t PIN_IR_PUMP2 = 26; // Sensor IR di posisi Pompa 2
+const uint8_t FLOW_PIN = 33;     // Sensor Flowmeter Pompa 1 (menghitung putaran air)
+const uint8_t FLOW_PIN2 = 32;    // Sensor Flowmeter Pompa 2
+
+// Setting Logika (TRUE/FALSE)
 const uint8_t PUMP1_MANUAL = false;
 const uint8_t PUMP2_MANUAL = false;
-const bool IR_ACTIVE_LOW = true;
-const bool RELAY_ACTIVE_LOW = true;
+const bool IR_ACTIVE_LOW = true;    // Apakah sensor IR aktif saat sinyal LOW (0 Volt)? Ya.
+const bool RELAY_ACTIVE_LOW = true; // Apakah Relay nyala saat sinyal LOW? Ya (Kebanyakan relay module aktif LOW).
 
-// ========== GLOBAL STATE & CALIBRATION ==========
-double ml_per_ms_p1 = 0.010;
-double ml_per_ms_p2 = 0.010;
-int32_t cut_ahead_ms = 120;
-float pulsesPerMl = 4.85f;
-float pulsesPerMl2 = 4.85f;
+// ==========================================================================================
+// 4. GLOBAL VARIABLES (DATA SEMENTARA)
+// ==========================================================================================
+// Variabel ini "hidup" selama alat menyala untuk menyimpan status terkini.
 
+// Kalibrasi (Agar takaran air pas)
+double ml_per_ms_p1 = 0.010; // Kecepatan pompa 1 (ml per milidetik) - untuk mode waktu
+double ml_per_ms_p2 = 0.010; // Kecepatan pompa 2
+int32_t cut_ahead_ms = 120;  // Waktu berhenti lebih awal agar tidak tumpah (karena inersia air)
+float pulsesPerMl = 4.85f;   // Berapa pulsa sensor flow untuk 1 ml air (Pompa 1)
+float pulsesPerMl2 = 4.85f;  // Berapa pulsa sensor flow untuk 1 ml air (Pompa 2)
+
+// Status Pompa (Nyala/Mati)
 bool lastPump1State = false;
 bool lastPump2State = false;
 
+// Penghitung Flowmeter (Volatile karena diubah oleh Interrupt mendadak)
 volatile uint32_t flowPulseCount = 0;
 volatile uint32_t flowPulseCount2 = 0;
 volatile bool pumpBusy = false;
 
-// ========== DYNAMIC SCHEDULER STRUCT ==========
+// ==========================================================================================
+// 5. STRUKTUR DATA (DATA TYPES)
+// ==========================================================================================
+// Kita membuat tipe data baru bernama 'Schedule' untuk menyimpan data jadwal dengan rapi.
 struct Schedule
 {
-    String id;           // Firebase key
-    String categoryName; // ⭐ Tambahan untuk category
-    uint8_t enabled;
-    uint8_t hour;
-    uint8_t minute;
-    uint8_t dowMask;
-    uint16_t volA;
-    uint16_t volB;
-    uint16_t count;
-    String liquidNameA; // ⭐ Tambahan untuk liquid name A
-    String liquidNameB; // ⭐ Tambahan untuk liquid name B
-    int32_t lastRunYMD; // Tracking per schedule
+    String id;           // ID unik di Firebase
+    String categoryName; // Nama kategori (misal: "Paket Kecil")
+    uint8_t enabled;     // 1 = Aktif, 0 = Mati
+    uint8_t hour;        // Jam (0-23)
+    uint8_t minute;      // Menit (0-59)
+    uint8_t dowMask;     // Masker Hari (Bitmask: Senin, Selasa, dst.)
+    uint16_t volA;       // Volume air A (ml)
+    uint16_t volB;       // Volume air B (ml)
+    uint16_t count;      // Jumlah botol yang ingin diproduksi
+    String liquidNameA;  // Nama cairan A (misal: "Sirup")
+    String liquidNameB;  // Nama cairan B (misal: "Air")
+    int32_t lastRunYMD;  // Tanggal terakhir jalan (agar tidak jalan 2x sehari)
 };
 
-std::vector<Schedule> schedules; // Dynamic array
+std::vector<Schedule> schedules; // List (Daftar) untuk menampung banyak jadwal sekaligus
 
-// ========== PRODUCTION STATE ==========
+// Status Produksi (Sedang bikin botol atau tidak?)
 bool productionActive = false;
-uint16_t targetBottleCount = 0;
-uint16_t bottleCounter = 0;
+uint16_t targetBottleCount = 0; // Target total botol
+uint16_t bottleCounter = 0;     // Botol yang sudah selesai
 uint16_t volumeAFromFirebase = 0;
 uint16_t volumeBFromFirebase = 0;
 String categoryNameFromFirebase = "";
 String liquidNameAFromFirebase = "Liquid A";
 String liquidNameBFromFirebase = "Liquid B";
-bool finishingConveyorRun = false;
-unsigned long finishingStartMs = 0;
-const unsigned long FINISHING_DURATION_MS = 5000;
+bool finishingConveyorRun = false;                // Mode mengosongkan conveyor di akhir
+unsigned long finishingStartMs = 0;               // Waktu mulai finishing
+const unsigned long FINISHING_DURATION_MS = 5000; // Lama conveyor jalan di akhir (5 detik)
 
+// Tahapan Botol (State Machine)
 enum BottleState
 {
-    WAIT_P1,
-    DONE_P1,
-    DONE_BOTH
+    WAIT_P1,  // Menunggu di Pompa 1
+    DONE_P1,  // Selesai Pompa 1
+    DONE_BOTH // Selesai Semua
 };
 BottleState bottleState = WAIT_P1;
 
-String devicePath = "/dispenser/" + String(DEVICE_ID);
+String devicePath = "/dispenser/" + String(DEVICE_ID); // Alamat folder alat ini di Firebase
 
-// ========== POLLING TIMERS ==========
+// Timer (Untuk melakukan cek berkala tanpa menghentikan program)
 unsigned long lastPowerCheck = 0;
 unsigned long lastCalibCheck = 0;
 unsigned long lastScheduleCheck = 0;
 unsigned long lastIRDebug = 0;
-const unsigned long POWER_CHECK_INTERVAL = 1000;     // 1 detik
-const unsigned long CALIB_CHECK_INTERVAL = 2000;     // 2 detik
-const unsigned long SCHEDULE_CHECK_INTERVAL = 10000; // 1 menit
-const unsigned long IR_DEBUG_INTERVAL = 1000;        // 1 detik
+const unsigned long POWER_CHECK_INTERVAL = 1000;     // Cek tombol power tiap 1 detik
+const unsigned long CALIB_CHECK_INTERVAL = 2000;     // Cek kalibrasi tiap 2 detik
+const unsigned long SCHEDULE_CHECK_INTERVAL = 10000; // Cek jadwal tiap 10 detik (seharusnya 1 menit)
+const unsigned long IR_DEBUG_INTERVAL = 1000;        // Print status IR tiap 1 detik
 
-// Debug mode untuk test IR
-bool debugIRMode = false;
+bool debugIRMode = false; // Mode tes sensor IR
 
-// ========== HELPERS & ISR ==========
-void IRAM_ATTR flowPulseISR() { flowPulseCount++; }
-void IRAM_ATTR flowPulseISR2() { flowPulseCount2++; }
+// ==========================================================================================
+// 6. FUNGSI PEMBANTU (HELPER FUNCTIONS)
+// ==========================================================================================
 
+// Ini dipanggil OTOMATIS saat sensor flowmeter berputar (Interrupt)
+void IRAM_ATTR flowPulseISR() { flowPulseCount++; }   // Tambah hitungan pompa 1
+void IRAM_ATTR flowPulseISR2() { flowPulseCount2++; } // Tambah hitungan pompa 2
+
+// Fungsi simpel untuk menyalakan/mematikan relay dengan logika yang benar (Active Low/High)
 inline void pump1RelayOn() { digitalWrite(PUMP1_RELAY_PIN, RELAY_ACTIVE_LOW ? LOW : HIGH); }
 inline void pump1RelayOff() { digitalWrite(PUMP1_RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW); }
 inline void pump2RelayOn() { digitalWrite(PUMP2_RELAY_PIN, RELAY_ACTIVE_LOW ? LOW : HIGH); }
@@ -119,55 +172,49 @@ inline void pump2RelayOff() { digitalWrite(PUMP2_RELAY_PIN, RELAY_ACTIVE_LOW ? H
 inline void convRelayOn() { digitalWrite(CONV_RELAY_PIN, RELAY_ACTIVE_LOW ? LOW : HIGH); }
 inline void convRelayOff() { digitalWrite(CONV_RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW); }
 
-// ========== FIREBASE SYNC FUNCTIONS ==========
+// ==========================================================================================
+// 7. FIREBASE & DATA
+// ==========================================================================================
+
+// Fungsi untuk mengambil DATA JADWAL dari Firebase
 void loadSchedulesFromFirebase()
 {
-    schedules.clear();
+    // Gunakan vektor sementara agar jika download gagal, jadwal lama TIDAK HILANG.
+    std::vector<Schedule> tempSchedules;
 
     String schedulesPath = devicePath + "/schedules";
-    Serial.println("[FIREBASE] ========================================");
-    Serial.print("[FIREBASE] Loading schedules from: ");
-    Serial.println(schedulesPath);
 
+    // Hanya print sesekali atau jika debug (opsional), tapi di sini kita biarkan agar user tahu prosesnya
+    Serial.println("[FIREBASE] Loading schedules...");
+
+    // Minta data JSON dari Firebase
     if (Firebase.getJSON(fbdo, schedulesPath))
     {
-        Serial.println("[FIREBASE] ✓ Firebase GET success!");
-
         String rawJson = fbdo.payload();
-        Serial.print("[FIREBASE] Raw JSON length: ");
-        Serial.println(rawJson.length());
 
+        // Cek apakah datanya kosong atau rusak
         if (rawJson.length() < 10 || rawJson == "null" || rawJson == "[]")
-        {
-            Serial.println("[FIREBASE] ⚠ Empty or null response!");
-            Serial.println("[FIREBASE] ========================================");
             return;
-        }
 
-        Serial.print("[FIREBASE] Raw JSON: ");
-        Serial.println(rawJson);
-
-        // Gunakan ArduinoJson untuk parse array
+        // Parse (terjemahkan) JSON
         DynamicJsonDocument doc(8192);
         DeserializationError error = deserializeJson(doc, rawJson);
         if (error)
         {
-            Serial.print("[FIREBASE] ✗ JSON parsing failed: ");
+            Serial.print("[FIREBASE] JSON parsing failed: ");
             Serial.println(error.c_str());
-            Serial.println("[FIREBASE] ========================================");
             return;
         }
 
         JsonArray arr = doc.as<JsonArray>();
-        Serial.print("[FIREBASE] Total schedules in array: ");
-        Serial.println(arr.size());
 
+        // Loop untuk membaca setiap jadwal
         for (size_t i = 0; i < arr.size(); i++)
         {
             JsonObject schedObj = arr[i].as<JsonObject>();
 
             Schedule sched;
-            sched.id = String(i); // Bisa tetap pakai index sebagai id
+            sched.id = String(i);
             sched.categoryName = schedObj["categoryName"] | "Unnamed";
             sched.enabled = schedObj["enabled"] | 0;
             sched.hour = schedObj["hour"] | 0;
@@ -178,56 +225,47 @@ void loadSchedulesFromFirebase()
             sched.count = schedObj["count"] | 0;
             sched.liquidNameA = schedObj["liquidNameA"] | "Liquid A";
             sched.liquidNameB = schedObj["liquidNameB"] | "Liquid B";
+
+            // LOGIKA PENTING: Preserve State
+            // Defaultnya reset (-1), TAPI jika kita punya data lama di index yang sama,
+            // salin status 'lastRunYMD' agar tidak jalan 2 kali sehari cuma gara-gara reload.
             sched.lastRunYMD = -1;
+            if (i < schedules.size())
+            {
+                // Kita asumsi index tidak berubah (user tidak hapus jadwal di tengah)
+                // Jika ingin lebih aman, bisa cek string comparison categoryName dulu.
+                sched.lastRunYMD = schedules[i].lastRunYMD;
+            }
 
-            schedules.push_back(sched);
+            tempSchedules.push_back(sched);
 
-            Serial.print("[FIREBASE] ✓ Added: ");
-            Serial.print(sched.id);
-            Serial.print(" | Category: ");
-            Serial.print(sched.categoryName);
-            Serial.print(" | En: ");
-            Serial.print(sched.enabled);
-            Serial.print(" | Time: ");
-            if (sched.hour < 10)
-                Serial.print("0");
-            Serial.print(sched.hour);
-            Serial.print(":");
-            if (sched.minute < 10)
-                Serial.print("0");
-            Serial.print(sched.minute);
-            Serial.print(" | DOW: ");
-            Serial.print(sched.dowMask);
-            Serial.print(" | Cnt: ");
-            Serial.print(sched.count);
-            Serial.print(" | A: ");
-            Serial.print(sched.volA);
-            Serial.print("ml | B: ");
-            Serial.print(sched.volB);
-            Serial.println("ml");
+            Serial.print("Loaded Scheduel: ");
+            Serial.println(sched.categoryName);
         }
+
+        // SWAP: Update jadwal utama HANYA jika semua berhasil
+        schedules = tempSchedules;
+        Serial.println("[FIREBASE] Schedules updated successfully (Safe).");
     }
     else
     {
-        Serial.println("[FIREBASE] ✗ Firebase GET failed!");
-        Serial.print("[FIREBASE] Error: ");
+        // JIKA GAGAL (SINYAL JELEK)
+        Serial.print("[FIREBASE] Error loading schedules: ");
         Serial.println(fbdo.errorReason());
-        Serial.print("[FIREBASE] HTTP Code: ");
-        Serial.println(fbdo.httpCode());
+        Serial.println("[FIREBASE] KEEPING OLD SCHEDULES (Signal Trouble Protection)");
     }
-
-    Serial.print("[FIREBASE] Total schedules loaded: ");
-    Serial.println(schedules.size());
-    Serial.println("[FIREBASE] ========================================");
 }
 
+// Fungsi untuk setor update ke Firebase
 void updateCurrentBottleToFirebase()
 {
+    // Mengirim angka botol yang sudah jadi
     Firebase.setInt(fbdo, devicePath + "/currentBottle", bottleCounter);
 }
 
 void updateStatusToFirebase(bool isRunning)
 {
+    // Memberitahu Firebase apakah alat sedang jalan atau diam
     Firebase.setBool(fbdo, devicePath + "/status", isRunning);
 }
 
@@ -236,17 +274,24 @@ void updatePowerToFirebase(bool powerState)
     Firebase.setBool(fbdo, devicePath + "/power", powerState);
 }
 
-// ========== POLLING FUNCTIONS ==========
+// ==========================================================================================
+// 8. CEK STATUS (POLLING)
+// ==========================================================================================
+
+// Cek tombol Power/Start dari Aplikasi
 void pollPowerState()
 {
+    // Cek waktu dulu, jangan terlalu sering (spam)
     if (millis() - lastPowerCheck < POWER_CHECK_INTERVAL)
         return;
     lastPowerCheck = millis();
 
+    // Baca status 'power' dari Firebase
     if (Firebase.getBool(fbdo, devicePath + "/power"))
     {
         bool powerState = fbdo.to<bool>();
 
+        // Jika Power ON tapi produksi belum mulai -> MULAI PRODUKSI
         if (powerState && !productionActive)
         {
             Serial.println("[POWER] Starting production...");
@@ -254,27 +299,15 @@ void pollPowerState()
             bottleCounter = 0;
             bottleState = WAIT_P1;
 
+            // Ambil target setting dari Firebase langsung jika start manual
             if (Firebase.getInt(fbdo, devicePath + "/bottleCount"))
-            {
                 targetBottleCount = fbdo.to<int>();
-                Serial.print("[POWER] Target bottles: ");
-                Serial.println(targetBottleCount);
-            }
-
             if (Firebase.getInt(fbdo, devicePath + "/volumeFilledA"))
-            {
                 volumeAFromFirebase = fbdo.to<int>();
-                Serial.print("[POWER] Volume A: ");
-                Serial.println(volumeAFromFirebase);
-            }
-
             if (Firebase.getInt(fbdo, devicePath + "/volumeFilledB"))
-            {
                 volumeBFromFirebase = fbdo.to<int>();
-                Serial.print("[POWER] Volume B: ");
-                Serial.println(volumeBFromFirebase);
-            }
         }
+        // Jika Power OFF tapi produksi sedang jalan -> STOP PRODUKSI
         else if (!powerState && productionActive)
         {
             Serial.println("[POWER] Stopping production");
@@ -286,28 +319,29 @@ void pollPowerState()
     }
 }
 
+// Cek perintah Kalibrasi (Setting akurasi pompa) dari Aplikasi
 void pollCalibrationCommands()
 {
     if (millis() - lastCalibCheck < CALIB_CHECK_INTERVAL)
         return;
     lastCalibCheck = millis();
 
-    // Check calibration command
+    // 1. Cek Apakah ada perintah command? (misal: "RUN_P1")
     if (Firebase.getString(fbdo, devicePath + "/calibration/command"))
     {
         String cmd = fbdo.to<String>();
 
         if (cmd == "RUN_P1")
         {
-            Serial.println("[CALIB] Running Pump 1");
+            Serial.println("[CALIB] Running Pump 1 (Test 5 Detik)");
             pump1RelayOn();
             delay(5000);
             pump1RelayOff();
-            Firebase.setString(fbdo, devicePath + "/calibration/command", "IDLE");
+            Firebase.setString(fbdo, devicePath + "/calibration/command", "IDLE"); // Reset jadi IDLE
         }
         else if (cmd == "RUN_P2")
         {
-            Serial.println("[CALIB] Running Pump 2");
+            Serial.println("[CALIB] Running Pump 2 (Test 5 Detik)");
             pump2RelayOn();
             delay(5000);
             pump2RelayOff();
@@ -315,19 +349,19 @@ void pollCalibrationCommands()
         }
         else if (cmd == "TEST_IR")
         {
-            Serial.println("[CALIB] IR Test Mode ON");
+            Serial.println("[CALIB] Debug Mode IR ON");
             debugIRMode = true;
             Firebase.setString(fbdo, devicePath + "/calibration/command", "IDLE");
         }
         else if (cmd == "TEST_IR_OFF")
         {
-            Serial.println("[CALIB] IR Test Mode OFF");
+            Serial.println("[CALIB] Debug Mode IR OFF");
             debugIRMode = false;
             Firebase.setString(fbdo, devicePath + "/calibration/command", "IDLE");
         }
         else if (cmd == "TEST_CONV")
         {
-            Serial.println("[CALIB] Testing Conveyor");
+            Serial.println("[CALIB] Test Conveyor (5 Detik)");
             convRelayOn();
             delay(5000);
             convRelayOff();
@@ -335,53 +369,23 @@ void pollCalibrationCommands()
         }
     }
 
-    // Check calibration values
+    // 2. Update Nilai Kalibrasi jika ada perubahan di Firebase
     if (Firebase.getDouble(fbdo, devicePath + "/calibration/ml_per_ms_p1"))
     {
         double newVal = fbdo.to<double>();
         if (newVal != ml_per_ms_p1)
-        {
             ml_per_ms_p1 = newVal;
-            Serial.print("[CALIB] ml_per_ms_p1 = ");
-            Serial.println(ml_per_ms_p1, 5);
-        }
     }
-
+    // ... (kode serupa untuk pump2 dan pulse config) ...
+    // Saya persingkat komen disini, tapi logikanya sama: baca firebase -> update variabel lokal.
     if (Firebase.getDouble(fbdo, devicePath + "/calibration/ml_per_ms_p2"))
-    {
-        double newVal = fbdo.to<double>();
-        if (newVal != ml_per_ms_p2)
-        {
-            ml_per_ms_p2 = newVal;
-            Serial.print("[CALIB] ml_per_ms_p2 = ");
-            Serial.println(ml_per_ms_p2, 5);
-        }
-    }
-
+        ml_per_ms_p2 = fbdo.to<double>();
     if (Firebase.getDouble(fbdo, devicePath + "/calibration/pulse1"))
-    {
-        double newVal = fbdo.to<double>();
-        if (newVal != pulsesPerMl)
-        {
-            pulsesPerMl = newVal;
-            Serial.print("[CALIB] pulse1perml = ");
-            Serial.println(pulsesPerMl, 5);
-        }
-    }
-
+        pulsesPerMl = fbdo.to<double>();
     if (Firebase.getDouble(fbdo, devicePath + "/calibration/pulse2"))
-    {
-        double newVal = fbdo.to<double>();
-        if (newVal != pulsesPerMl2)
-        {
-            pulsesPerMl2 = newVal;
-            Serial.print("[CALIB] pulse2 permili = ");
-            Serial.println(pulsesPerMl2, 5);
-        }
-    }
+        pulsesPerMl2 = fbdo.to<double>();
 }
 
-// Debug IR Sensor
 void debugIRSensors()
 {
     if (!debugIRMode)
@@ -390,17 +394,14 @@ void debugIRSensors()
         return;
     lastIRDebug = millis();
 
+    // Baca sensor IR dan lapor ke Serial Monitor
     bool ir1 = sampleIRActive(PIN_IR_PUMP1);
     bool ir2 = sampleIRActive(PIN_IR_PUMP2);
 
     Serial.print("[IR DEBUG] IR1: ");
     Serial.print(ir1 ? "DETECTED" : "clear");
     Serial.print(" | IR2: ");
-    Serial.print(ir2 ? "DETECTED" : "clear");
-    Serial.print(" | Raw IR1: ");
-    Serial.print(digitalRead(PIN_IR_PUMP1));
-    Serial.print(" | Raw IR2: ");
-    Serial.println(digitalRead(PIN_IR_PUMP2));
+    Serial.println(ir2 ? "DETECTED" : "clear");
 }
 
 void pollScheduleUpdates()
@@ -408,41 +409,44 @@ void pollScheduleUpdates()
     if (millis() - lastScheduleCheck < SCHEDULE_CHECK_INTERVAL)
         return;
     lastScheduleCheck = millis();
-
-    Serial.println("[SCHEDULE] Checking for updates...");
-    loadSchedulesFromFirebase();
+    loadSchedulesFromFirebase(); // Reload data jadwal
 }
 
-// ========== LOGIKA PRODUKSI ==========
+// ==========================================================================================
+// 9. LOGIKA INTELIJEN (CORE LOGIC)
+// ==========================================================================================
+
+// Fungsi untuk mengeluarkan air sejumlah 'target_ml'
 void dispensePump(uint8_t pumpId, double target_ml)
 {
-    if (pumpId == 1)
+    if (pumpId == 1) // POMPA 1
     {
-        if (target_ml > 50.0)
+        if (target_ml > 50.0) // Jika volume besar, pakai Flow Sensor
         {
-            // FLOW-SENSOR MODE
-            uint32_t targetPulses = (uint32_t)ceil(target_ml * pulsesPerMl);
+            uint32_t targetPulses = (uint32_t)ceil(target_ml * pulsesPerMl); // Hitung target pulsa
             noInterrupts();
             flowPulseCount = 0;
-            interrupts();
-            pump1RelayOn();
+            interrupts(); // Reset hitungan
+
+            pump1RelayOn(); // NYALAKAN POMPA
+
             unsigned long startMs = millis();
+            // Tunggu sampai target tercapai ATAU timeout 50 detik (biar gak banjir kalau sensor rusak)
             while (flowPulseCount < targetPulses && (millis() - startMs < 50000))
             {
                 delay(1);
             }
-            pump1RelayOff();
+            pump1RelayOff(); // MATIKAN POMPA
         }
-        else
+        else // Jika volume kecil, pakai Timer (Waktu)
         {
-            // TIMED MODE
-            long run_ms = (long)round(target_ml / ml_per_ms_p1) - cut_ahead_ms;
+            long run_ms = (long)round(target_ml / ml_per_ms_p1) - cut_ahead_ms; // Hitung waktu
             pump1RelayOn();
-            delay(max(0L, run_ms));
+            delay(max(0L, run_ms)); // Tunggu
             pump1RelayOff();
         }
     }
-    else if (pumpId == 2)
+    else if (pumpId == 2) // POMPA 2 (Logika sama persis)
     {
         if (target_ml > 50.0)
         {
@@ -468,11 +472,14 @@ void dispensePump(uint8_t pumpId, double target_ml)
     }
 }
 
+// Membaca status IR apakah mendeteksi benda (memperhitungkan Active Low/High)
 bool sampleIRActive(uint8_t irPin)
 {
+    // Jika active low: LOW artinya ada benda. Jika active high: HIGH artinya ada benda.
     return IR_ACTIVE_LOW ? (digitalRead(irPin) == LOW) : (digitalRead(irPin) == HIGH);
 }
 
+// Fungsi PENTING: Menunggu botol lewat di depan sensor IR
 bool waitForPumpIRTrigger(uint8_t pumpId)
 {
     uint8_t irPin = (pumpId == 1) ? PIN_IR_PUMP1 : PIN_IR_PUMP2;
@@ -481,81 +488,84 @@ bool waitForPumpIRTrigger(uint8_t pumpId)
     Serial.print(pumpId);
     Serial.println(" CLEAR...");
 
-    // Pastikan CLEAR stabil
+    // 1. Tunggu sampai sensor BERSIH dulu (tidak ada tangan/botol nyangkut)
     unsigned long clearStart = millis();
     while (sampleIRActive(irPin))
     {
         if (millis() - clearStart > 3000)
-        {
-            Serial.println("[IR] Stuck ACTIVE, forcing clear");
+        { // Kalau 3 detik tertutup terus, error/force clear
+            Serial.println("[IR] Stuck ACTIVE, forcing clear (Asumsi sensor kotor)");
             break;
         }
         delay(10);
     }
-
-    delay(100); // debounce CLEAR
+    delay(100); // Jeda sedikit
 
     Serial.print("[IR] Waiting IR");
     Serial.print(pumpId);
     Serial.println(" DETECT...");
 
-    // Tunggu DETECT baru
+    // 2. Tunggu sampai ada botol DATANG
     while (true)
     {
-        if (sampleIRActive(irPin))
+        if (sampleIRActive(irPin)) // Ada sesuatu!
         {
-            delay(50); // debounce
-            if (sampleIRActive(irPin))
+            delay(50);                 // Debounce (pastikan bukan noise/gangguan sesaat)
+            if (sampleIRActive(irPin)) // Masih ada? Oke valid.
             {
                 Serial.print("[IR] IR");
                 Serial.print(pumpId);
-                Serial.println(" DETECTED (EDGE)");
+                Serial.println(" DETECTED!");
                 return true;
             }
         }
-        pollPowerState();
+        pollPowerState(); // Tetap cek tombol power emergency stop saat menunggu
+
+        // Logic tambahan: Kalau user mematikan mesin saat nunggu botol, keluar loop
+        if (!productionActive)
+            return false;
+
         delay(20);
     }
 }
 
+// LOGIKA UTAMA SATU SIKLUS BOTOL
 int processOneBottleRealtime()
 {
-    // SKENARIO 1: Butuh Pump1 DAN Pump2 (CONTINUOUS PROCESSING)
+    // SKENARIO 1: ISI DUA JENIS CAIRAN (Pump 1 + Pump 2)
     if (volumeAFromFirebase > 0 && volumeBFromFirebase > 0)
     {
-        // ========== FASE 1: TUNGGU & ISI PUMP1 ==========
+        // --- STEP 1: PUMP 1 ---
         Serial.println("[PROD] Waiting for bottle at IR1...");
         if (!waitForPumpIRTrigger(1))
-            return -1;
+            return -1; // Tunggu botol sampai
 
-        convRelayOff();
-        Serial.println("[PROD] IR1 DETECTED! Conveyor stopped.");
+        convRelayOff(); // Stop conveyor agar botol diam pas di bawah nozzle
         Serial.println("[PROD] Filling Pump1...");
-        dispensePump(1, volumeAFromFirebase);
+        dispensePump(1, volumeAFromFirebase); // Isi air
         Serial.println("[PROD] Pump1 DONE!");
-        
-        // ========== FASE 2: PINDAH KE PUMP2 (LANGSUNG!) ==========
-        convRelayOn();
-        Serial.println("[PROD] Conveyor moving to IR2...");
-        delay(200);  // Debounce conveyor start & stabilize
-        
+
+        // --- STEP 2: PINDAH KE PUMP 2 ---
+        convRelayOn(); // Jalan lagi conveyor
+        Serial.println("[PROD] Moving to IR2...");
+        delay(200);
+
         Serial.println("[PROD] Waiting for bottle at IR2...");
         if (!waitForPumpIRTrigger(2))
-            return -1;
+            return -1; // Tunggu botol sampai di sensor 2
 
-        convRelayOff();
-        Serial.println("[PROD] IR2 DETECTED! Conveyor stopped.");
+        convRelayOff(); // Stop conveyor lagi
         Serial.println("[PROD] Filling Pump2...");
-        dispensePump(2, volumeBFromFirebase);
+        dispensePump(2, volumeBFromFirebase); // Isi air kedua
         Serial.println("[PROD] Pump2 DONE!");
 
-        convRelayOn();
-        Serial.println("[PROD] ✓ BOTTLE COMPLETE! Conveyor running...");
-        
-        return 1;  // 1 botol selesai (kedua pump)
+        convRelayOn(); // Jalan lagi conveyor untuk buang botol
+        Serial.println("[PROD] ✓ BOTTLE COMPLETE!");
+
+        return 1; // Sukses
     }
-    
-    // SKENARIO 2: Hanya Pump1
+
+    // SKENARIO 2: HANYA PUMP 1
     else if (volumeAFromFirebase > 0)
     {
         Serial.println("[PROD] Waiting for bottle at IR1 (Pump1 only)...");
@@ -563,16 +573,14 @@ int processOneBottleRealtime()
             return -1;
 
         convRelayOff();
-        Serial.println("[PROD] IR1 DETECTED! Filling Pump1...");
         dispensePump(1, volumeAFromFirebase);
-        
-        convRelayOn();
-        Serial.println("[PROD] ✓ BOTTLE COMPLETE! Pump1 done.");
 
+        convRelayOn();
+        Serial.println("[PROD] ✓ BOTTLE COMPLETE!");
         return 1;
     }
-    
-    // SKENARIO 3: Hanya Pump2
+
+    // SKENARIO 3: HANYA PUMP 2
     else if (volumeBFromFirebase > 0)
     {
         Serial.println("[PROD] Waiting for bottle at IR2 (Pump2 only)...");
@@ -580,68 +588,69 @@ int processOneBottleRealtime()
             return -1;
 
         convRelayOff();
-        Serial.println("[PROD] IR2 DETECTED! Filling Pump2...");
         dispensePump(2, volumeBFromFirebase);
-        
-        convRelayOn();
-        Serial.println("[PROD] ✓ BOTTLE COMPLETE! Pump2 done.");
 
+        convRelayOn();
+        Serial.println("[PROD] ✓ BOTTLE COMPLETE!");
         return 1;
     }
 
-    return -1;  // Invalid configuration
+    return -1; // Error konfigurasi (0 ml)
 }
 
-// ========== SCHEDULER (FIXED) ==========
+// ==========================================================================================
+// 10. SCHEDULER (PENJADWALAN)
+// ==========================================================================================
+
+// Fungsi ini mengecek apakah sekarang saatnya menjalankan jadwal otomatis
 void checkAndArmProduction()
 {
-    // Jangan check schedule kalau production sudah jalan
     if (productionActive)
-        return;
+        return; // Kalau lagi kerja, jangan diganggu
 
-    DateTime now = rtc.now();
-    int32_t today = now.year() * 10000 + now.month() * 100 + now.day();
+    DateTime now = rtc.now();                                           // Cek jam sekarang
+    int32_t today = now.year() * 10000 + now.month() * 100 + now.day(); // Contoh: 20241025
 
+    // Loop semua jadwal yang ada
     for (size_t i = 0; i < schedules.size(); i++)
     {
         Schedule &sched = schedules[i];
 
-        // Skip jika disabled
         if (!sched.enabled)
-            continue;
-
-        // 🔥 Skip jika sudah jalan hari ini
+            continue; // Skip kalau dimatikan
         if (sched.lastRunYMD == today)
-            continue;
+            continue; // Skip kalau sudah jalan hari ini
 
-        // Skip jika bukan hari yang tepat (day of week)
+        // Cek Hari (Bitmasking logic)
+        // Jika bit hari ini 1, berarti schedule aktif hari ini.
         if (!(sched.dowMask & (1 << now.dayOfTheWeek())))
             continue;
 
-        // Skip jika bukan jam & menit yang tepat
-        if (sched.hour != now.hour() || sched.minute != now.minute())
+        // Cek Waktu (Catch-up Logic)
+        // Hitung total menit dari tengah malam agar perbandingan lebih mudah
+        int currentMinutes = now.hour() * 60 + now.minute();
+        int schedMinutes = sched.hour * 60 + sched.minute;
+
+        // Jika waktu sekarang < waktu jadwal, berarti BELUM SAATNYA -> Skip
+        // Jika waktu sekarang >= waktu jadwal, DAN belum jalan hari ini (cek lastRunYMD diatas) -> JALANKAN (Catch-up)
+        if (currentMinutes < schedMinutes)
             continue;
 
-        // ✅ SEMUA KONDISI TERPENUHI - JALANKAN SCHEDULE
-        Serial.println("=================================");
-        Serial.print("[SCHEDULE] 🚀 Triggering: ");
-        Serial.println(sched.id);
-        Serial.print("[SCHEDULE] ⏰ Time: ");
-        Serial.print(now.hour());
-        Serial.print(":");
-        if (now.minute() < 10)
-            Serial.print("0");
-        Serial.println(now.minute());
-        Serial.print("[SCHEDULE] 🍾 Bottles: ");
-        Serial.println(sched.count);
-        Serial.print("[SCHEDULE] 💧 VolA: ");
-        Serial.print(sched.volA);
-        Serial.print("ml | VolB: ");
-        Serial.print(sched.volB);
-        Serial.println("ml");
-        Serial.println("=================================");
+        // Optional: Log jika ini adalah jadwal susulan (telat lebih dari 1 menit)
+        if (currentMinutes > schedMinutes + 1)
+        {
+            Serial.print("[SCHEDULE] ⚠️ Catching up missed schedule from: ");
+            Serial.printf("%02d:%02d", sched.hour, sched.minute);
+            Serial.println(" (Signal/Power was lost?)");
+        }
 
-        // Set production parameters
+        // === JADWAL COCOK! EKSEKUSI ===
+        Serial.print("[SCHEDULE] 🚀 Triggering: ");
+        Serial.println(sched.categoryName);
+        Serial.print("[SCHEDULE] Vol A: ");
+        Serial.println(sched.volA);
+
+        // Setup Produksi otomatis
         productionActive = true;
         targetBottleCount = sched.count;
         volumeAFromFirebase = sched.volA;
@@ -650,54 +659,48 @@ void checkAndArmProduction()
         liquidNameAFromFirebase = sched.liquidNameA;
         liquidNameBFromFirebase = sched.liquidNameB;
         bottleCounter = 0;
-        // --- UPDATE KE RTDB AGAR APP ANDROID TAHU KATEGORI SAAT INI ---
+
+        // Update Info ke Firebase agar user tahu lagi ngerjain apa
         Firebase.setInt(fbdo, devicePath + "/bottleCount", targetBottleCount);
         Firebase.setInt(fbdo, devicePath + "/volumeFilledA", volumeAFromFirebase);
         Firebase.setInt(fbdo, devicePath + "/volumeFilledB", volumeBFromFirebase);
-
-        // ⭐ UPDATE PATH "category" DI FIREBASE
         Firebase.setString(fbdo, devicePath + "/category", categoryNameFromFirebase);
         Firebase.setString(fbdo, devicePath + "/liquidNameA", liquidNameAFromFirebase);
         Firebase.setString(fbdo, devicePath + "/liquidNameB", liquidNameBFromFirebase);
         Firebase.setInt(fbdo, devicePath + "/currentBottle", 0);
+
         bottleState = WAIT_P1;
 
-        // Update Firebase
-        updateStatusToFirebase(true);
+        updateStatusToFirebase(true); // Status: RUNNING
         updatePowerToFirebase(true);
 
-        // 🔥 KUNCI: Tandai schedule ini sudah jalan hari ini
-        sched.lastRunYMD = today;
-
-        // Hanya jalankan 1 schedule per check
-        break;
+        sched.lastRunYMD = today; // Tandai sudah jalan hari ini
+        break;                    // Cukup 1 jadwal triggernya
     }
 }
 
-// ========== RESET SCHEDULE DI TENGAH MALAM ==========
+// Reset status "sudah jalan" setiap berganti hari (tengah malam)
 void resetScheduleAtMidnight()
 {
     static int lastCheckedDay = -1;
     DateTime now = rtc.now();
 
-    // Cek apakah hari sudah berganti
-    if (lastCheckedDay != now.day())
+    if (lastCheckedDay != now.day()) // Tanggal berubah
     {
-        Serial.println("[SCHEDULE] 🌅 New day detected - resetting all schedules");
-
+        Serial.println("[SCHEDULE] 🌅 New day detected - Resetting schedules");
         for (size_t i = 0; i < schedules.size(); i++)
         {
-            schedules[i].lastRunYMD = -1;
+            schedules[i].lastRunYMD = -1; // Reset agar bisa jalan lagi besok
         }
-
         lastCheckedDay = now.day();
     }
 }
 
+// Cek tombol manual di aplikasi (Pompa dipencet manual lewat HP)
 void pollpumpUpdates()
 {
     if (productionActive)
-        return;
+        return; // Manual pump disable saat produksi
 
     static unsigned long lastPollManual = 0;
     if (millis() - lastPollManual < 1000)
@@ -708,59 +711,40 @@ void pollpumpUpdates()
     bool remotePump2 = lastPump2State;
 
     if (Firebase.getBool(fbdo, devicePath + "/pump1"))
-    {
         remotePump1 = fbdo.to<bool>();
-    }
     if (Firebase.getBool(fbdo, devicePath + "/pump2"))
-    {
         remotePump2 = fbdo.to<bool>();
-    }
 
-    // Edge Detection untuk Pump 1
+    // Jika status berubah (dari OFF ke ON atau sebaliknya), gerakkan relay
     if (remotePump1 != lastPump1State)
     {
         if (remotePump1)
-        {
             pump1RelayOn();
-            Serial.println("[MANUAL] Pump1 ON");
-        }
         else
-        {
             pump1RelayOff();
-            Serial.println("[MANUAL] Pump1 OFF");
-        }
         lastPump1State = remotePump1;
     }
-
-    // Edge Detection untuk Pump 2
     if (remotePump2 != lastPump2State)
     {
         if (remotePump2)
-        {
             pump2RelayOn();
-            Serial.println("[MANUAL] Pump2 ON");
-        }
         else
-        {
             pump2RelayOff();
-            Serial.println("[MANUAL] Pump2 OFF");
-        }
         lastPump2State = remotePump2;
     }
 }
 
+// ==========================================================================================
+// 11. SETUP (PERSIAPAN AWAL)
+// ==========================================================================================
 void setup()
 {
-    Serial.begin(115200);
+    Serial.begin(115200); // Mulai komunikasi Serial
     delay(200);
 
-    Serial.println("=================================");
-    Serial.println("   ESP32 Auto Dispenser v2.0    ");
-    Serial.println("   Fixed Dynamic Schedule        ");
-    Serial.println("=================================");
-    Serial.print("BOOT REASON: ");
-    Serial.println(esp_reset_reason());
+    Serial.println("=== ESP32 Auto Dispenser Starting ===");
 
+    // Setting mode PIN (Input/Output)
     pinMode(PUMP1_RELAY_PIN, OUTPUT);
     pinMode(PUMP2_RELAY_PIN, OUTPUT);
     pinMode(CONV_RELAY_PIN, OUTPUT);
@@ -769,14 +753,19 @@ void setup()
     pinMode(FLOW_PIN, INPUT_PULLUP);
     pinMode(FLOW_PIN2, INPUT_PULLUP);
 
+    // Matikan semua di awal agar aman
     pump1RelayOff();
     pump2RelayOff();
     convRelayOff();
 
+    // Pasang sensor flowmeter ke interrupt
     attachInterrupt(digitalPinToInterrupt(FLOW_PIN), flowPulseISR, RISING);
     attachInterrupt(digitalPinToInterrupt(FLOW_PIN2), flowPulseISR2, RISING);
 
+    // Konek WiFi
     Serial.println("\n[WIFI] Connecting...");
+    WiFi.setAutoReconnect(true); // Auto reconnect jika putus
+    WiFi.persistent(true);       // Simpan setting
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     while (WiFi.status() != WL_CONNECTED)
     {
@@ -784,162 +773,74 @@ void setup()
         Serial.print(".");
     }
     Serial.println("\n[WIFI] ✓ Connected!");
-    Serial.print("[WIFI] IP Address: ");
-    Serial.println(WiFi.localIP());
 
     // Setup Firebase
     config.host = FIREBASE_HOST;
     config.signer.tokens.legacy_token = FIREBASE_AUTH;
     config.timeout.serverResponse = 10 * 1000;
-
     Firebase.begin(&config, &auth);
     Firebase.reconnectWiFi(true);
 
-    Serial.println("[FIREBASE] Connecting...");
-    delay(2000);
-
-    if (Firebase.setString(fbdo, devicePath + "/test", "connected"))
-    {
-        Serial.println("[FIREBASE] ✓ Connected successfully!");
-    }
-    else
-    {
-        Serial.println("[FIREBASE] ✗ Connection failed!");
-        Serial.println("Reason: " + fbdo.errorReason());
-    }
-
+    // Cek RTC (Jam)
     if (!rtc.begin())
-    {
-        Serial.println("[RTC] ✗ Failed to initialize!");
-    }
+        Serial.println("[RTC] ✗ Failed!");
     else
-    {
-        Serial.println("[RTC] ✓ Initialized");
-        DateTime now = rtc.now();
-        Serial.print("[RTC] Current time: ");
-        Serial.print(now.year());
-        Serial.print("/");
-        Serial.print(now.month());
-        Serial.print("/");
-        Serial.print(now.day());
-        Serial.print(" ");
-        Serial.print(now.hour());
-        Serial.print(":");
-        Serial.print(now.minute());
-        Serial.print(":");
-        Serial.println(now.second());
-    }
+        Serial.println("[RTC] ✓ OK");
 
-    // Test Firebase paths
-    Serial.println("\n[DEBUG] Testing Firebase paths...");
-
-    // Test 1: Root device path
-    Serial.print("[DEBUG] Device path: ");
-    Serial.println(devicePath);
-    if (Firebase.getString(fbdo, devicePath + "/test"))
-    {
-        Serial.print("[DEBUG] ✓ Device path exists: ");
-        Serial.println(fbdo.to<String>());
-    }
-    else
-    {
-        Serial.println("[DEBUG] ✗ Device path failed!");
-    }
-
-    // Test 2: Check if schedules node exists
-    String schedulesPath = devicePath + "/schedules";
-    Serial.print("[DEBUG] Schedules path: ");
-    Serial.println(schedulesPath);
-
-    if (Firebase.getJSON(fbdo, schedulesPath))
-    {
-        String json = fbdo.jsonString();
-        Serial.print("[DEBUG] ✓ Schedules JSON: ");
-        Serial.println(json);
-    }
-    else
-    {
-        Serial.println("[DEBUG] ✗ Schedules not found!");
-        Serial.print("[DEBUG] Error: ");
-        Serial.println(fbdo.errorReason());
-
-        // Create dummy schedule untuk test
-        Serial.println("[DEBUG] Creating test schedule...");
-        FirebaseJson testSched;
-        testSched.set("enabled", 1);
-        testSched.set("hour", 10);
-        testSched.set("minute", 30);
-        testSched.set("dowMask", 127);
-        testSched.set("volA", 100);
-        testSched.set("volB", 50);
-        testSched.set("count", 5);
-
-        if (Firebase.setJSON(fbdo, schedulesPath + "/1", testSched))
-        {
-            Serial.println("[DEBUG] ✓ Test schedule created!");
-        }
-        else
-        {
-            Serial.println("[DEBUG] ✗ Failed to create test schedule");
-        }
-    }
-
+    // Load jadwal awal
     loadSchedulesFromFirebase();
-    Serial.println("\n=================================");
-    Serial.println("[SETUP] ✓ Complete - Polling Mode Active");
-    Serial.println("=================================\n");
+
+    Serial.println("[SETUP] ✓ READY!");
 }
 
+// ==========================================================================================
+// 12. LOOP (PROGRAM UTAMA / PERULANGAN)
+// ==========================================================================================
 void loop()
 {
-    // Debug IR sensors jika mode debug aktif
+    // 1. Cek sensor & timer background task
     debugIRSensors();
-
-    // Reset schedule setiap hari baru
     resetScheduleAtMidnight();
-
-    // Polling Firebase
     pollPowerState();
     pollCalibrationCommands();
     pollScheduleUpdates();
 
-    // Pump manual (hanya saat IDLE)
+    // 2. Cek Manual Control (Jika tidak sedang produksi otomatis)
     if (!productionActive)
     {
         pollpumpUpdates();
     }
 
-    // Check scheduler
+    // 3. Cek Scheduler (Apakah saatnya produksi otomatis?)
     checkAndArmProduction();
 
-    // LOGIKA PRODUKSI UTAMA
+    // 4. LOGIKA PRODUKSI UTAMA
     if (productionActive)
     {
-        // Safety: matikan pump manual jika ada
+        // Safety: Pastikan pompa manual mati saat otomatis jalan
         if (lastPump1State || lastPump2State)
         {
             pump1RelayOff();
             pump2RelayOff();
             lastPump1State = false;
             lastPump2State = false;
-            Firebase.setBool(fbdo, devicePath + "/pump1", false);
-            Firebase.setBool(fbdo, devicePath + "/pump2", false);
-            Serial.println("[SAFETY] Manual pumps forced OFF for production");
         }
 
+        // Cek apakah target jumlah botol sudah tercapai?
         if (bottleCounter >= targetBottleCount)
         {
-            // Finishing conveyor run
+            // Sudah selesai semua botol! Jalan conveyor sebentar untuk membuang botol terakhir.
             if (!finishingConveyorRun)
             {
-                Serial.println("[PROD] All bottles done! Finishing conveyor run...");
+                Serial.println("[PROD] All bottles done! Clearing conveyor...");
                 finishingConveyorRun = true;
                 finishingStartMs = millis();
                 convRelayOn();
             }
+            // Tunggu 5 detik, lalu matikan semua.
             if (millis() - finishingStartMs >= FINISHING_DURATION_MS)
             {
-                Serial.println("[PROD] ✓ Production complete!");
+                Serial.println("[PROD] ✓ JOB COMPLETED!");
                 convRelayOff();
                 productionActive = false;
                 finishingConveyorRun = false;
@@ -949,31 +850,31 @@ void loop()
         }
         else
         {
-            // Produksi aktif, proses botol
-            bool convIsOn = (digitalRead(CONV_RELAY_PIN) == (RELAY_ACTIVE_LOW ? LOW : HIGH));
+            // Belum selesai, lanjut proses botol.
 
+            // Nyalakan conveyor jika mati (untuk mencari botol)
+            bool convIsOn = (digitalRead(CONV_RELAY_PIN) == (RELAY_ACTIVE_LOW ? LOW : HIGH));
             if (!convIsOn)
             {
                 convRelayOn();
-                Serial.println("[PROD] Conveyor started, waiting for bottle...");
+                Serial.println("[PROD] Conveyor running, searching for bottle...");
                 delay(100);
             }
 
+            // Jalankan proses 1 botol
             int res = processOneBottleRealtime();
 
-            if (res == 1)
+            if (res == 1) // Sukses 1 botol
             {
                 bottleCounter++;
-                Serial.print("[PROD] ✓ Bottle completed: ");
-                Serial.print(bottleCounter);
-                Serial.print("/");
-                Serial.println(targetBottleCount);
+                Serial.print("[PROD] Count: ");
+                Serial.println(bottleCounter);
                 updateCurrentBottleToFirebase();
                 delay(500);
             }
-            else if (res < 0)
+            else if (res < 0) // Error
             {
-                Serial.println("[PROD] ✗ Error or timeout - stopping production");
+                Serial.println("[PROD] ✗ Error detected - Stopping.");
                 productionActive = false;
                 convRelayOff();
                 pump1RelayOff();
@@ -984,33 +885,17 @@ void loop()
     }
     else
     {
-        // Produksi tidak aktif
+        // Jika IDLE (tidak produksi), pastikan conveyor mati
         convRelayOff();
-
-        if (!lastPump1State)
-        {
-            pump1RelayOff();
-        }
-        if (!lastPump2State)
-        {
-            pump2RelayOff();
-        }
     }
 
-    // Update water level
+    // 5. Update Water Level Tank (Ultrasonic) ke Firebase
     static unsigned long lastWL = 0;
-    String basePath = devicePath;
-    if (millis() - lastWL >= 500)
-    {
-        updateWaterLevelTank(
-            fbdo,
-            basePath,
-            TRIG_A,
-            ECHO_A,
-            TRIG_B,
-            ECHO_B);
+    if (millis() - lastWL >= 5000)
+    { // Ubah dari 500ms ke 5000ms (5 detik) agar tidak membebani WiFi
+        updateWaterLevelTank(fbdo, devicePath, TRIG_A, ECHO_A, TRIG_B, ECHO_B);
         lastWL = millis();
     }
 
-    delay(10);
+    delay(10); // Istirahat sejenak agar CPU tidak panas/hang
 }
